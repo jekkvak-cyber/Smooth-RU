@@ -9,6 +9,32 @@
  choice!(Size { Normal, Small, Large, Larger });
  choice!(Engine { Google, DuckDuckGo, Bing, Brave });
  
+--- a/crates/core/src/date.rs
++++ b/crates/core/src/date.rs
+@@ -105,6 +105,13 @@
+ 
+ /// `4h 13m`, `8m`, `20s`.
+ pub fn span(secs: i64) -> String {
++    if crate::i18n::russian() {
++        if (1..60).contains(&secs) { return format!("{secs} с"); }
++        let m = (secs.max(0) + 30) / 60;
++        return if m >= 1440 { format!("{} д {} ч", m / 1440, m / 60 % 24) }
++        else if m >= 60 { format!("{} ч {} мин", m / 60, m % 60) }
++        else { format!("{m} мин") };
++    }
+     if (1..60).contains(&secs) {
+         return format!("{secs}s");
+     }
+@@ -120,6 +127,9 @@
+ 
+ /// The same without rounding, for what somebody has asked for: `1m 30s`.
+ pub fn exact(secs: i64) -> String {
++    if crate::i18n::russian() && (61..3600).contains(&secs) && secs % 60 != 0 {
++        return format!("{} мин {} с", secs / 60, secs % 60);
++    }
+     match secs {
+         61..3600 if secs % 60 != 0 => format!("{}m {}s", secs / 60, secs % 60),
+         _ => span(secs),
 --- a/crates/core/src/i18n.rs
 +++ b/crates/core/src/i18n.rs
 @@ -1,36 +1,63 @@
@@ -144,6 +170,30 @@
          set_polish(false);
          assert_eq!(long_date(crate::date::Date::new(2026, 12, 24)), "Thursday, December 24");
      }
+--- a/crates/core/src/quickadd.rs
++++ b/crates/core/src/quickadd.rs
+@@ -113,9 +113,9 @@
+             return Some(());
+         }
+         let k = match unit.as_str() {
+-            "h" | "hr" | "hour" | "hours" | "godz" | "g" => 3600,
+-            "m" | "min" | "mins" | "minutes" | "minut" => 60,
+-            "s" | "sec" | "secs" | "sek" => 1,
++            "h" | "hr" | "hour" | "hours" | "godz" | "g" | "ч" | "час" | "часа" | "часов" => 3600,
++            "m" | "min" | "mins" | "minutes" | "minut" | "м" | "мин" | "минута" | "минуты" | "минут" => 60,
++            "s" | "sec" | "secs" | "sek" | "с" | "сек" | "секунда" | "секунды" | "секунд" => 1,
+             _ => return None,
+         };
+         let secs = (num.replace(',', ".").parse::<f64>().ok()? * k as f64).round();
+@@ -167,6 +167,8 @@
+             ("25", 1500),
+             ("10m", 600),
+             ("1h 30m", 5400),
++            ("1 ч 30 мин", 5400),
++            ("20 с", 20),
+             ("1h30", 0),
+             ("90s", 90),
+             ("1:30", 90),
 --- a/crates/platform/src/apps.rs
 +++ b/crates/platform/src/apps.rs
 @@ -58,6 +58,7 @@
@@ -154,29 +204,36 @@
      let read = || -> Result<Vec<(App, bool)>> {
          unsafe {
              let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
-@@ -75,6 +76,22 @@
-                 let i = i.cast::<IShellItem2>().ok();
-                 let get = |k| i.as_ref().map(|i| prop(i, k)).unwrap_or_default();
-                 let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
-+                if windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x19 {
-+                    let prefix = a.id.split('_').next().unwrap_or("");
-+                    let fallback = match (prefix, a.name.as_str()) {
-+                        ("Microsoft.WindowsCalculator", "Calculator") => Some("Калькулятор"),
-+                        ("Microsoft.WindowsNotepad", "Notepad") => Some("Блокнот"),
-+                        ("Microsoft.WindowsTerminal", "Terminal" | "Windows Terminal") => Some("Терминал"),
-+                        ("Microsoft.Windows.Photos", "Photos") => Some("Фотографии"),
-+                        ("Microsoft.WindowsCamera", "Camera") => Some("Камера"),
-+                        ("Microsoft.WindowsAlarms", "Clock" | "Alarms & Clock") => Some("Часы"),
-+                        ("Microsoft.ScreenSketch", "Snipping Tool") => Some("Ножницы"),
-+                        ("Microsoft.MicrosoftStickyNotes", "Sticky Notes") => Some("Записки"),
-+                        ("Microsoft.WindowsSoundRecorder", "Sound Recorder" | "Voice Recorder") => Some("Звукозапись"),
-+                        _ => None,
-+                    };
-+                    if let Some(name) = fallback { a.name = name.to_string(); }
-+                }
-                 if a.id.contains('!') {
-                     a.place = get(&PACKAGE_PLACE);
-                     a.remove = removable(get(&PACKAGE_NAME));
+@@ -101,6 +102,29 @@
+             _ if own => Remove::List,
+             _ => Remove::No,
+         };
++    }
++    // Display-only localization, after uninstall/target matching; preserve app IDs.
++    if smooth_core::i18n::russian() || unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 0x19 {
++        for a in &mut v {
++            let prefix = a.id.split('_').next().unwrap_or("");
++            let fallback = match (prefix, a.name.as_str()) {
++                ("Microsoft.WindowsCalculator", "Calculator") => Some("Калькулятор"),
++                ("Microsoft.WindowsNotepad", "Notepad") => Some("Блокнот"),
++                ("Microsoft.WindowsTerminal", "Terminal" | "Windows Terminal") => Some("Терминал"),
++                ("Microsoft.Windows.Photos", "Photos") => Some("Фотографии"),
++                ("Microsoft.WindowsCamera", "Camera") => Some("Камера"),
++                ("Microsoft.WindowsAlarms", "Clock" | "Alarms & Clock") => Some("Часы"),
++                ("Microsoft.ScreenSketch", "Snipping Tool") => Some("Ножницы"),
++                ("Microsoft.MicrosoftStickyNotes", "Sticky Notes") => Some("Записки"),
++                ("Microsoft.WindowsSoundRecorder", "Sound Recorder" | "Voice Recorder") => Some("Звукозапись"),
++                ("microsoft.windowscommunicationsapps" | "Microsoft.WindowsCommunicationsApps", "Calendar") => Some("Календарь"),
++                ("microsoft.windowscommunicationsapps" | "Microsoft.WindowsCommunicationsApps", "Mail") => Some("Почта"),
++                ("Microsoft.Windows.Explorer", "Explorer" | "File Explorer") => Some("Проводник"),
++                ("windows.immersivecontrolpanel", "Settings") => Some("Параметры"),
++                _ => None,
++            };
++            if let Some(name) = fallback { a.name = name.to_string(); }
++        }
+     }
+     v
+ }
 --- a/crates/platform/src/util.rs
 +++ b/crates/platform/src/util.rs
 @@ -143,6 +143,7 @@
@@ -263,7 +320,42 @@
              st.cfg.bar.floating_panels = floating;
 --- a/crates/shell/src/render.rs
 +++ b/crates/shell/src/render.rs
-@@ -35,14 +35,14 @@
+@@ -27,6 +27,34 @@
+ use windows::core::Result;
+ use windows::Win32::System::WinRT::*;
+ 
++// Localize sample labels only; application identifiers and user data remain unchanged.
++fn demo_label(en: &str) -> &str {
++    if !smooth_core::i18n::russian() { return en; }
++    match en {
++        "Explorer" => "Проводник", "Notepad" => "Блокнот",
++        "Calculator" => "Калькулятор", "Terminal" => "Терминал",
++        "Notes" => "Заметки", "Settings" => "Параметры",
++        "Task Manager" => "Диспетчер задач", "Snipping Tool" => "Ножницы",
++        "Remote Desktop" => "Удалённый рабочий стол",
++        "Pictures" => "Изображения", "Packing list" => "Список вещей",
++        "Recipes" => "Рецепты", "Ideas for the garden" => "Идеи для сада",
++        "Headphones" => "Наушники", "Desk speakers" => "Колонки",
++        "Keyboard" => "Клавиатура", "Balanced" => "Сбалансированный",
++        "High performance" => "Высокая производительность",
++        "Lighthouse" => "Маяк", "Harbour Guest" => "Гостевая сеть", "Library" => "Библиотека",
++        "Games" => "Игры", "Mail" => "Почта", "Calendar" => "Календарь",
++        "Messages" => "Сообщения", "Design review" => "Обсуждение дизайна",
++        "Starts in 15 minutes in the small room" => "Через 15 минут в малом зале",
++        "Are we still on for tomorrow? I can bring the prints." => "Завтра всё в силе? Я принесу распечатки.",
++        "Meet at the north entrance, 13:00" => "Встреча у северного входа, 13:00",
++        "Send the invoice" => "Отправить счёт", "Water the plants" => "Полить растения",
++        "Book train tickets" => "Купить билеты на поезд", "Small room" => "Малый зал",
++        "Dinner with Ola" => "Ужин с Олей", "Dentist" => "Стоматолог",
++        "Release day" => "День релиза", "Call the bank" => "Позвонить в банк",
++        _ => en,
++    }
++}
++
+ /// `what out.png [light] [pl] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
+ /// picture is used as it is, so that several views can be put back into one scene.
+ pub fn run(args: &[String]) -> Result<()> {
+@@ -35,14 +63,14 @@
          let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
          let has = |f: &str| args.iter().any(|a| a == f);
          let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
@@ -280,7 +372,16 @@
              // Sharp enough to be seen from up close.
              crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
              let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
-@@ -484,7 +484,7 @@
+@@ -165,7 +193,7 @@
+                 let i = st.tray.len();
+                 st.icons.borrow_mut().insert(format!("tray:{i}"), Some(Bitmap::new(p.w, p.h, p.bgra.clone())));
+                 let mut icon = os::tray::Icon::default();
+-                icon.tip = label.into();
++                icon.tip = demo_label(label).into();
+                 icon.pin_key = id.into();
+                 icon.image = Some(Arc::new(p));
+                 st.tray.push(icon);
+@@ -484,7 +512,7 @@
      cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
      cfg.feeds.github = "ada".into();
      cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -289,6 +390,109 @@
      let day = Date::new(2026, 5, 14);
      (st.now, st.day) = (day.at(16 * 60 + 29), day);
      st.user = "Ada Nowak".into();
+@@ -510,7 +538,7 @@
+         st.wallpaper = Some(Bitmap::new(p.w, p.h, p.bgra));
+     }
+     st.pal = Palette::new(dark, st.accent, st.cfg.look.tint);
+-    let app = |id: &str, name: &str, t: &str| os::apps::App { id: id.into(), name: name.into(), target: t.into(), ..Default::default() };
++    let app = |id: &str, name: &str, t: &str| os::apps::App { id: id.into(), name: demo_label(name).into(), target: t.into(), ..Default::default() };
+     st.apps = vec![
+         app("Microsoft.Windows.Explorer", "Explorer", ""),
+         app("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Notepad", ""),
+@@ -542,7 +570,7 @@
+                 62 => "Recipes",
+                 _ => "Ideas for the garden",
+             };
+-            st.wins.push(os::wins::Win { hwnd: *w, title: title.into(), aumid: t.id.clone(), exe: String::new(), pid: 1, minimized: w % 4 == 3, monitor: 1 });
++            st.wins.push(os::wins::Win { hwnd: *w, title: demo_label(title).into(), aumid: t.id.clone(), exe: String::new(), pid: 1, minimized: w % 4 == 3, monitor: 1 });
+         }
+     }
+     st.active = 21;
+@@ -573,7 +601,7 @@
+         can_seek: true,
+         sources: 2,
+     });
+-    let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
++    let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: demo_label(name).into(), headphones: h };
+     let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
+     st.sound = os::audio::Sound {
+         volume: 0.62,
+@@ -582,27 +610,27 @@
+         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
+         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
+     };
+-    let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
+-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
++    let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: demo_label(s).into(), signal, secure, known, connected, profile: String::new() };
++    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: demo_label(n).into(), connected, battery };
+     st.net = os::net::Net {
+         online: true,
+-        name: "Lighthouse".into(),
++        name: demo_label("Lighthouse").into(),
+         wireless: true,
+         bars: 3,
+         wifi: Some(true),
+         bluetooth: Some(true),
+         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
+         blocked: false,
+-        failed: Some("Harbour Guest".into()),
++        failed: Some(demo_label("Harbour Guest").into()),
+         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
+     };
+-    st.wifi_ask = Some("Library".into());
++    st.wifi_ask = Some(demo_label("Library").into());
+     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
+     st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
+     st.mode = Some(os::power::Mode::Balanced);
+-    st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
++    st.plans = vec![os::power::Plan { id: 1, name: demo_label("Balanced").into(), active: true }, os::power::Plan { id: 2, name: demo_label("High performance").into(), active: false }];
+     const GB: u64 = 1 << 30;
+-    let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
++    let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: demo_label(label).into(), free: free * GB, total: total * GB, busy };
+     st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
+     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
+     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
+@@ -613,10 +641,10 @@
+     let utc = os::util::now();
+     let note = |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note {
+         id,
+-        app: app.into(),
++        app: demo_label(app).into(),
+         aumid: aumid.into(),
+-        title: title.into(),
+-        body: body.into(),
++        title: demo_label(title).into(),
++        body: demo_label(body).into(),
+         at: utc - ago,
+         face: None,
+         link: None,
+@@ -625,20 +653,20 @@
+         note(1, "Mail", "MSEdge", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),
+         note(2, "Calendar", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Design review", "Starts in 15 minutes in the small room", 3000),
+     ];
+-    st.code = Some(Code { digits: "482913".into(), from: "Messages".into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
++    st.code = Some(Code { digits: "482913".into(), from: demo_label("Messages").into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
+     for (t, k) in [
+         (500, StashKind::Text("https://www.rust-lang.org/learn".into())),
+         (90, StashKind::Files(vec![r"C:\Windows\notepad.exe".into(), "b".into()])),
+-        (40, StashKind::Text("Meet at the north entrance, 13:00".into())),
+-        (5, StashKind::Code { code: "482913".into(), from: "Messages".into() }),
++        (40, StashKind::Text(demo_label("Meet at the north entrance, 13:00").into())),
++        (5, StashKind::Code { code: "482913".into(), from: demo_label("Messages").into() }),
+     ] {
+         st.stash.push(k, utc - t, None);
+     }
+     st.stash.items[1].pinned = true;
+-    st.todos = [("Send the invoice", false), ("Water the plants", false), ("Book train tickets", true)].iter().map(|t| Todo { text: t.0.into(), done: t.1, day }).collect();
+-    let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
++    st.todos = [("Send the invoice", false), ("Water the plants", false), ("Book train tickets", true)].iter().map(|t| Todo { text: demo_label(t.0).into(), done: t.1, day }).collect();
++    let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: demo_label(t).into(), place: demo_label(place).into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
+     st.events = vec![ev("Design review", "Small room", 0, 990, 45), ev("Dinner with Ola", "", 0, 1140, 90), ev("Dentist", "", 2, 600, 30), ev("Release day", "", 4, 540, 60)];
+-    st.own = vec![OwnEvent { title: "Call the bank".into(), start: day.at(17 * 60 + 30) }];
++    st.own = vec![OwnEvent { title: demo_label("Call the bank").into(), start: day.at(17 * 60 + 30) }];
+     st.weather = Some(Weather {
+         temp: 17.0,
+         feels: 15.4,
 --- a/crates/shell/src/search.rs
 +++ b/crates/shell/src/search.rs
 @@ -182,7 +182,7 @@
@@ -302,7 +506,30 @@
          st
 --- a/crates/shell/src/state.rs
 +++ b/crates/shell/src/state.rs
-@@ -650,7 +650,7 @@
+@@ -548,6 +548,22 @@
+         if let Some(a) = self.app(id) {
+             return a.name.clone();
+         }
++        if smooth_core::i18n::russian() {
++            let at = id.to_ascii_lowercase();
++            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_ascii_lowercase() + "\\";
++            if at.starts_with(&root) {
++                let name = match at.rsplit('\\').next().unwrap_or("") {
++                    "explorer.exe" => Some("Проводник"),
++                    "notepad.exe" => Some("Блокнот"),
++                    "calc.exe" => Some("Калькулятор"),
++                    "taskmgr.exe" => Some("Диспетчер задач"),
++                    "regedit.exe" => Some("Редактор реестра"),
++                    "snippingtool.exe" => Some("Ножницы"),
++                    _ => None,
++                };
++                if let Some(name) = name { return name.to_string(); }
++            }
++        }
+         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
+     }
+     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
+@@ -650,7 +666,7 @@
      use super::*;
      #[test]
      fn a_second_screen_shows_what_is_on_it() {
@@ -311,7 +538,7 @@
          st.main = 1;
          for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
              st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
-@@ -673,7 +673,7 @@
+@@ -673,7 +689,7 @@
      }
      #[test]
      fn a_holiday_lasts_all_day() {
@@ -330,6 +557,39 @@
 -}
 +    format!("{} {u}", if (smooth_core::i18n::polish() || smooth_core::i18n::russian()) { s.replace('.', ",") } else { s })
 +}
+--- a/crates/shell/src/views/bar.rs
++++ b/crates/shell/src/views/bar.rs
+@@ -721,7 +721,7 @@
+             let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(210.0).ceil() + 1.0;
+             f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
+             f.gap(8.0);
+-            f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, 12.5, 400, c.dim);
++            f.text(&if min > 0 { format!("{} {min} {}", tr("in"), if smooth_core::i18n::russian() { "мин" } else { "min" }) } else { tr("now").to_string() }, 12.5, 400, c.dim);
+             f.gap(18.0);
+         }
+     }
+--- a/crates/shell/src/views/home.rs
++++ b/crates/shell/src/views/home.rs
+@@ -220,7 +220,7 @@
+     ui.button(focus, Some(g::FOCUS), &format!("{} {m}", tr("Focus")), Kind::Primary, Act::Focus);
+     a.cut_right(8.0);
+     for n in [15, 5] {
+-        ui.button(a.cut_right(if n > 9 { 62.0 } else { 55.0 }), None, &format!("{n} min"), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} min", tr("Timer"));
++        ui.button(a.cut_right(if n > 9 { 62.0 } else { 55.0 }), None, &format!("{n} {}", if smooth_core::i18n::russian() { "мин" } else { "min" }), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} {}", tr("Timer"), if smooth_core::i18n::russian() { "мин" } else { "min" });
+         a.cut_right(6.0);
+     }
+     ui.spot(a, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
+@@ -247,8 +247,8 @@
+     let s = (super::bar::utc(st) - utc).max(0);
+     match s {
+         0..=59 => tr("now").into(),
+-        60..=3599 => format!("{} min", s / 60),
+-        3600..=86399 => format!("{} h", s / 3600),
++        60..=3599 => format!("{} {}", s / 60, if smooth_core::i18n::russian() { "мин" } else { "min" }),
++        3600..=86399 => format!("{} {}", s / 3600, if smooth_core::i18n::russian() { "ч" } else { "h" }),
+         _ => smooth_core::i18n::plural((s / 86400) as u64, "day", "days", ["dzień", "dni", "dni"]),
+     }
+ }
 --- a/crates/shell/src/views/mod.rs
 +++ b/crates/shell/src/views/mod.rs
 @@ -240,7 +240,7 @@
@@ -383,6 +643,15 @@
          s.replace('.', ",")
      } else {
          s
+@@ -209,7 +209,7 @@
+     ui.right(sky_name(w.sky), rect(h.x, h.y + 32.0, h.w, 18.0), 12.5, 400, c.dim);
+     a.cut_top(8.0);
+     let row = a.cut_top(24.0).columns(3, 4.0);
+-    for (r, (l, v)) in row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} km/h", w.wind)), (tr("Humidity"), format!("{:.0}%", w.humidity))]) {
++    for (r, (l, v)) in row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} {}", w.wind, if smooth_core::i18n::russian() { "км/ч" } else { "km/h" })), (tr("Humidity"), format!("{:.0}%", w.humidity))]) {
+         let lw = ui.p.measure(l, 12.0, 400) + 5.0;
+         ui.text(l, r, 12.0, 400, c.faint);
+         ui.text(&v, rect(r.x + lw, r.y, r.w - lw, r.h), 12.0, 600, c.dim);
 @@ -555,7 +555,7 @@
      use super::*;
  
@@ -422,7 +691,7 @@
 +Good evening = Добрый вечер
 +Good night = Спокойной ночи
 +Paused = Приостановлено
-+Focus = Фокусировка
++Focus = Фокус
 +Continue = Продолжить
 +Resume = Возобновить
 +Pause = Пауза
@@ -497,7 +766,7 @@
 +Back = Назад
 +more = ещё
 +Efficiency = Экономия энергии
-+Balanced = Сбалансированный
++Balanced = Баланс
 +Performance = Производительность
 +Off = Выкл.
 +Network = Сеть
@@ -515,7 +784,7 @@
 +Colour picker = Пипетка
 +Night light = Ночной свет
 +Cast = Трансляция
-+Accessibility = Специальные возможности
++Accessibility = Доступность
 +In the background = В фоне
 +App in the background = Фоновое приложение
 +is listening = использует микрофон
@@ -535,7 +804,7 @@
 +Plan = План
 +Power settings = Параметры питания
 +Connected = Подключено
-+Connect = Подключить
++Connect = Подкл.
 +Password = Пароль
 +Paired = Сопряжено
 +Play through = Воспроизводить через
@@ -544,7 +813,7 @@
 +System sounds = Системные звуки
 +Unmute = Включить звук
 +Mute = Выключить звук
-+Muted = Звук выключен
++Muted = Выкл.
 +Game = Игра
 +App = Приложение
 +Run as administrator = Запуск от имени администратора
